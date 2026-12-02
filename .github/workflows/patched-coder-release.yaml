@@ -96,9 +96,11 @@ jobs:
           existing="$(git ls-remote --heads origin "refs/heads/$branch")"
           if [[ -n "$existing" ]]; then
             git fetch --no-tags --depth=2 origin "refs/heads/$branch"
-            [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$(git rev-parse 'HEAD^{tree}')" ]]
-            [[ "$(git rev-parse 'FETCH_HEAD^')" == "$base" ]]
-            git checkout --detach FETCH_HEAD
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$base" ]]; then
+              [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$(git rev-parse 'HEAD^{tree}')" ]]
+              [[ "$(git rev-parse 'FETCH_HEAD^')" == "$base" ]]
+              git checkout --detach FETCH_HEAD
+            fi
           fi
           git switch -c "$branch"
           {
@@ -106,9 +108,26 @@ jobs:
             echo "PATCH_TAG=$UPSTREAM_TAG-$PATCH_SUFFIX"
             echo "CODER_BUILD_VERSION=${UPSTREAM_TAG#v}+$PATCH_SUFFIX"
             echo "IMAGE=$IMAGE_REPO:${UPSTREAM_TAG#v}-$PATCH_SUFFIX"
+            echo "UPSTREAM_COMMIT=$base"
             echo "SOURCE_COMMIT=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
           git show --stat --oneline HEAD
+
+      - name: Publish patched source branch before compiling
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Seed the ref at an existing upstream commit through the native API.
+          # The following fast-forward push changes only the patch, not workflows.
+          git diff --quiet "$UPSTREAM_COMMIT" HEAD -- .github/workflows/
+          if [[ -z "$(git ls-remote --heads origin "refs/heads/$PATCH_BRANCH")" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs"               -f ref="refs/heads/$PATCH_BRANCH" -f sha="$UPSTREAM_COMMIT" >/dev/null
+          fi
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$PATCH_BRANCH"
+          [[ "$(git ls-remote --heads origin "refs/heads/$PATCH_BRANCH" | cut -f1)" == "$SOURCE_COMMIT" ]]
 
       - name: Free space on the disposable hosted runner
         run: |
@@ -167,20 +186,18 @@ jobs:
             -t "$IMAGE" "$context"
           docker run --rm --entrypoint /opt/coder "$IMAGE" version | grep -F "$CODER_BUILD_VERSION"
 
-      - name: Publish source branch and tested image
+      - name: Publish tested image and completion tag
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
-          gh auth setup-git
-          git push origin "HEAD:refs/heads/$PATCH_BRANCH"
+          [[ "$(git ls-remote --heads origin "refs/heads/$PATCH_BRANCH" | cut -f1)" == "$SOURCE_COMMIT" ]]
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           docker push "$IMAGE"
           docker buildx imagetools inspect "$IMAGE"
           # Never force an existing tag; a successful publication is the completion marker.
-          git tag "$PATCH_TAG" "$SOURCE_COMMIT"
-          git push origin "refs/tags/$PATCH_TAG"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs"             -f ref="refs/tags/$PATCH_TAG" -f sha="$SOURCE_COMMIT" >/dev/null
           printf 'Published %s from %s\n' "$IMAGE" "$SOURCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"

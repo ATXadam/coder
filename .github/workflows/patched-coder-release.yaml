@@ -115,18 +115,19 @@ jobs:
 
       - name: Publish patched source branch before compiling
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PATCH_REF_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          # Seed the ref at an existing upstream commit through the native API.
-          # The following fast-forward push changes only the patch, not workflows.
           git diff --quiet "$UPSTREAM_COMMIT" HEAD -- .github/workflows/
-          if [[ -z "$(git ls-remote --heads origin "refs/heads/$PATCH_BRANCH")" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/git/refs"               -f ref="refs/heads/$PATCH_BRANCH" -f sha="$UPSTREAM_COMMIT" >/dev/null
+          existing="$(git ls-remote --heads origin "refs/heads/$PATCH_BRANCH" | cut -f1)"
+          if [[ "$existing" != "$SOURCE_COMMIT" ]]; then
+            if [[ -z "$GH_TOKEN" ]]; then
+              echo '::error::Set PATCH_REF_TOKEN to a repository-scoped token with Contents and Workflows write permission to publish new release branches.'
+              exit 1
+            fi
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "HEAD:refs/heads/$PATCH_BRANCH"
           fi
-          gh auth setup-git
-          git push origin "HEAD:refs/heads/$PATCH_BRANCH"
           [[ "$(git ls-remote --heads origin "refs/heads/$PATCH_BRANCH" | cut -f1)" == "$SOURCE_COMMIT" ]]
 
       - name: Free space on the disposable hosted runner
@@ -186,7 +187,7 @@ jobs:
             -t "$IMAGE" "$context"
           docker run --rm --entrypoint /opt/coder "$IMAGE" version | grep -F "$CODER_BUILD_VERSION"
 
-      - name: Publish tested image and completion tag
+      - name: Publish tested image
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -198,6 +199,13 @@ jobs:
           trap 'docker logout ghcr.io' EXIT
           docker push "$IMAGE"
           docker buildx imagetools inspect "$IMAGE"
-          # Never force an existing tag; a successful publication is the completion marker.
-          gh api "repos/$GITHUB_REPOSITORY/git/refs"             -f ref="refs/tags/$PATCH_TAG" -f sha="$SOURCE_COMMIT" >/dev/null
+      - name: Record completed publication
+        env:
+          GH_TOKEN: ${{ secrets.PATCH_REF_TOKEN || github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The completion tag references the already-published source branch.
+          # Never force an existing tag.
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$PATCH_TAG" -f sha="$SOURCE_COMMIT" >/dev/null
           printf 'Published %s from %s\n' "$IMAGE" "$SOURCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"

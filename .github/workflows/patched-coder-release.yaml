@@ -1,13 +1,13 @@
 name: Patched Coder release
 
-# Upstream release events are not delivered to forks; poll published releases.
+# Upstream release events are not delivered to forks; poll the upstream-designated latest release.
 on:
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: 'Published upstream tag (e.g. v2.39.5); empty discovers pending releases'
+        description: 'Published upstream tag (e.g. v2.39.5); empty selects upstream Latest'
         type: string
         required: false
 
@@ -28,9 +28,9 @@ jobs:
     if: github.repository == 'ATXadam/coder'
     runs-on: ubuntu-24.04
     outputs:
-      tags: ${{ steps.releases.outputs.tags }}
+      tag: ${{ steps.releases.outputs.tag }}
     steps:
-      - name: Find unpublished patched releases
+      - name: Check upstream-designated latest release
         id: releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,38 +41,33 @@ jobs:
           if [[ -n "$REQUESTED_TAG" ]]; then
             [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             release="$(gh api "repos/coder/coder/releases/tags/$REQUESTED_TAG")"
-            jq -e --arg tag "$REQUESTED_TAG" '.tag_name == $tag and (.draft|not) and (.prerelease|not)' <<< "$release" >/dev/null
-            candidates="$(jq -cn --arg tag "$REQUESTED_TAG" '[$tag]')"
           else
-            # Track the current release line and newer ones, not older LTS backports.
-            candidates="$(gh api --paginate --slurp 'repos/coder/coder/releases?per_page=100' |
-              jq -c 'add | map(select((.draft|not) and (.prerelease|not) and (.tag_name|test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
-                | map(.tag_name) | unique | map(select((.[1:]|split(".")|map(tonumber)) >= [2,39,5]))
-                | sort_by(.[1:]|split(".")|map(tonumber))')"
+            release="$(gh api repos/coder/coder/releases/latest)"
           fi
-          # The immutable Git tag is written only after the image push succeeds.
-          completed="$(git ls-remote --refs --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v*-$PATCH_SUFFIX" |
-            awk '{sub(/^refs\/tags\//,"",$2); print $2}')"
-          pending="$(jq -cn --argjson candidates "$candidates" --arg completed "$completed" --arg suffix "$PATCH_SUFFIX" \
-            '$candidates - ($completed|split("\n")|map(rtrimstr("-"+$suffix)))')"
-          printf 'tags=%s\n' "$pending" >> "$GITHUB_OUTPUT"
-          echo "Pending releases: $pending"
+          tag="$(jq -er 'select((.draft|not) and (.prerelease|not)) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$release")"
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$tag" == "$REQUESTED_TAG" ]]
+          fi
+          # The completion tag is written only after the image push succeeds.
+          completed="$(git ls-remote --refs --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag-$PATCH_SUFFIX")"
+          if [[ -n "$completed" ]]; then
+            echo "$tag already published; skipping."
+            tag=""
+          else
+            echo "Selected release: $tag"
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: discover
-    if: needs.discover.outputs.tags != '[]'
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        tag: ${{ fromJSON(needs.discover.outputs.tags) }}
+    if: needs.discover.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
       contents: write
       packages: write
     env:
-      UPSTREAM_TAG: ${{ matrix.tag }}
+      UPSTREAM_TAG: ${{ needs.discover.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

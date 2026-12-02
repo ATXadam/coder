@@ -1,0 +1,180 @@
+name: Patched Coder release
+
+# Upstream release events are not delivered to forks; poll published releases.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Published upstream tag (e.g. v2.39.5); empty discovers pending releases'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patched-coder-release
+  cancel-in-progress: false
+
+env:
+  PATCH_COMMIT: 30b0b5b9d309c30b335915e6fc2f98ab7759c372
+  PATCH_SUFFIX: devcontainer-agent-watch
+  IMAGE_REPO: ghcr.io/atxadam/coder
+
+jobs:
+  discover:
+    if: github.repository == 'ATXadam/coder'
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.releases.outputs.tags }}
+    steps:
+      - name: Find unpublished patched releases
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            release="$(gh api "repos/coder/coder/releases/tags/$REQUESTED_TAG")"
+            jq -e --arg tag "$REQUESTED_TAG" '.tag_name == $tag and (.draft|not) and (.prerelease|not)' <<< "$release" >/dev/null
+            candidates="$(jq -cn --arg tag "$REQUESTED_TAG" '[$tag]')"
+          else
+            # Track the current release line and newer ones, not older LTS backports.
+            candidates="$(gh api --paginate --slurp 'repos/coder/coder/releases?per_page=100' |
+              jq -c 'add | map(select((.draft|not) and (.prerelease|not) and (.tag_name|test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))))
+                | map(.tag_name) | unique | map(select((.[1:]|split(".")|map(tonumber)) >= [2,39,5]))
+                | sort_by(.[1:]|split(".")|map(tonumber))')"
+          fi
+          # The immutable Git tag is written only after the image push succeeds.
+          completed="$(git ls-remote --refs --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v*-$PATCH_SUFFIX" |
+            awk '{sub(/^refs\/tags\//,"",$2); print $2}')"
+          pending="$(jq -cn --argjson candidates "$candidates" --arg completed "$completed" --arg suffix "$PATCH_SUFFIX" \
+            '$candidates - ($completed|split("\n")|map(rtrimstr("-"+$suffix)))')"
+          printf 'tags=%s\n' "$pending" >> "$GITHUB_OUTPUT"
+          echo "Pending releases: $pending"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.tags != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        tag: ${{ fromJSON(needs.discover.outputs.tags) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      packages: write
+    env:
+      UPSTREAM_TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply the pinned fix to the exact upstream release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags --depth=2 origin "$PATCH_COMMIT"
+          git fetch --no-tags --depth=1 https://github.com/coder/coder.git "refs/tags/$UPSTREAM_TAG"
+          base="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          git checkout --detach "$base"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Fail closed if upstream changed the fix's context or absorbed the fix.
+          GIT_COMMITTER_DATE="$(git show -s --format=%cI "$base")" git cherry-pick -x "$PATCH_COMMIT"
+          branch="patched/$UPSTREAM_TAG-$PATCH_SUFFIX"
+          existing="$(git ls-remote --heads origin "refs/heads/$branch")"
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags --depth=2 origin "refs/heads/$branch"
+            [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$(git rev-parse 'HEAD^{tree}')" ]]
+            [[ "$(git rev-parse 'FETCH_HEAD^')" == "$base" ]]
+            git checkout --detach FETCH_HEAD
+          fi
+          git switch -c "$branch"
+          {
+            echo "PATCH_BRANCH=$branch"
+            echo "PATCH_TAG=$UPSTREAM_TAG-$PATCH_SUFFIX"
+            echo "CODER_BUILD_VERSION=${UPSTREAM_TAG#v}+$PATCH_SUFFIX"
+            echo "IMAGE=$IMAGE_REPO:${UPSTREAM_TAG#v}-$PATCH_SUFFIX"
+            echo "SOURCE_COMMIT=$(git rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+          git show --stat --oneline HEAD
+
+      - name: Free space on the disposable hosted runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+
+      - name: Set up release-pinned build tools
+        uses: ./.github/actions/setup-mise
+        with:
+          install-args: 'go node pnpm'
+          use-cache: 'false'
+
+      - name: Build the complete Linux AMD64 binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zstd
+          go mod download
+          make VERSION="$CODER_BUILD_VERSION" gen/mark-fresh
+          # This native target builds the frontend and all embedded slim agents.
+          make -j2 VERSION="$CODER_BUILD_VERSION" build/coder_linux_amd64
+          test -s site/out/index.html
+          test -n "$(find site/out/assets -type f -print -quit)"
+          test -s site/out/bin/coder.sha1
+          tar --zstd -tf site/out/bin/coder.tar.zst > "$RUNNER_TEMP/agent-files"
+          for agent in coder-linux-amd64 coder-linux-arm64 coder-linux-armv7 \
+            coder-darwin-amd64 coder-darwin-arm64 coder-windows-amd64.exe coder-windows-arm64.exe; do
+            grep -Fx "$agent" "$RUNNER_TEMP/agent-files"
+          done
+          go version -m build/coder_linux_amd64
+          build/coder_linux_amd64 version
+
+      - name: Run the devcontainer watch regression
+        run: go test ./agent/agentcontainers -run '^TestAPI$/^SubAgentLifecycle$' -count=1 -timeout=10m
+
+      - name: Package with upstream Dockerfiles and smoke-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="$(mktemp -d)"
+          trap 'rm -rf "$context"' EXIT
+          cp build/coder_linux_amd64 "$context/coder"
+          docker build --platform linux/amd64 -f scripts/Dockerfile.base -t coder-patched-base "$context"
+          docker build --platform linux/amd64 -f scripts/Dockerfile \
+            --build-arg BASE_IMAGE=coder-patched-base \
+            --build-arg CODER_VERSION="$CODER_BUILD_VERSION" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
+            -t "$IMAGE" "$context"
+          docker run --rm --entrypoint /opt/coder "$IMAGE" version | grep -F "$CODER_BUILD_VERSION"
+
+      - name: Publish source branch and tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$PATCH_BRANCH"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$IMAGE"
+          docker buildx imagetools inspect "$IMAGE"
+          # Never force an existing tag; a successful publication is the completion marker.
+          git tag "$PATCH_TAG" "$SOURCE_COMMIT"
+          git push origin "refs/tags/$PATCH_TAG"
+          printf 'Published %s from %s\n' "$IMAGE" "$SOURCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"

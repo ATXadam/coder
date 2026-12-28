@@ -173,6 +173,10 @@ jobs:
           context="$(mktemp -d)"
           trap 'rm -rf "$context"' EXIT
           cp build/coder_linux_amd64 "$context/coder"
+          # Newer upstream releases verify Terraform against their checked-in checksums.
+          if [[ -f provisioner/terraform/terraform_SHA256SUMS ]]; then
+            cp provisioner/terraform/terraform_SHA256SUMS "$context/terraform_SHA256SUMS"
+          fi
           docker build --platform linux/amd64 -f scripts/Dockerfile.base -t coder-patched-base "$context"
           docker build --platform linux/amd64 -f scripts/Dockerfile \
             --build-arg BASE_IMAGE=coder-patched-base \

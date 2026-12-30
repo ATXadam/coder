@@ -56,8 +56,10 @@ func readIgnoreFile(fileSystem afero.Fs, path, ignore string) ([]gitignore.Patte
 	return ps, nil
 }
 
-func ReadPatterns(ctx context.Context, logger slog.Logger, fileSystem afero.Fs, path string) ([]gitignore.Pattern, error) {
-	var ps []gitignore.Pattern
+// ReadPatterns combines global, repository and nested ignore rules without
+// descending into directories excluded by rules already read.
+func ReadPatterns(ctx context.Context, logger slog.Logger, fileSystem afero.Fs, path string, globalPatterns []gitignore.Pattern) ([]gitignore.Pattern, error) {
+	ps := append([]gitignore.Pattern(nil), globalPatterns...)
 
 	subPs, err := readIgnoreFile(fileSystem, path, gitInfoExcludeFile)
 	if err != nil {
@@ -65,6 +67,7 @@ func ReadPatterns(ctx context.Context, logger slog.Logger, fileSystem afero.Fs, 
 	}
 
 	ps = append(ps, subPs...)
+	matcher := gitignore.NewMatcher(ps)
 
 	if err := afero.Walk(fileSystem, path, func(path string, info fs.FileInfo, err error) error {
 		if err != nil {
@@ -78,12 +81,20 @@ func ReadPatterns(ctx context.Context, logger slog.Logger, fileSystem afero.Fs, 
 			return nil
 		}
 
+		// An excluded directory cannot be re-included by ignore files
+		// inside it. Prune it before attempting to read those files.
+		if matcher.Match(FilePathToParts(path), true) {
+			return fs.SkipDir
+		}
+
 		subPs, err := readIgnoreFile(fileSystem, path, gitignoreFile)
 		if err != nil {
 			return err
 		}
-
-		ps = append(ps, subPs...)
+		if len(subPs) > 0 {
+			ps = append(ps, subPs...)
+			matcher = gitignore.NewMatcher(ps)
+		}
 
 		return nil
 	}); err != nil {

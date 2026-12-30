@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4412,6 +4413,30 @@ func TestWithDevcontainersNameGeneration(t *testing.T) {
 	assert.Equal(t, "baz-project", response.Devcontainers[1].Name, "third devcontainer should use the folder name with a prefix since it collides with the first two")
 }
 
+// discoveryPermissionFS injects permission errors without depending on the
+// test process's UID or filesystem permission enforcement.
+type discoveryPermissionFS struct {
+	afero.Fs
+	denyStat    string
+	denyOpen    string
+	deniedOpens atomic.Int32
+}
+
+func (f *discoveryPermissionFS) Stat(name string) (os.FileInfo, error) {
+	if name == f.denyStat {
+		return nil, &os.PathError{Op: "stat", Path: name, Err: os.ErrPermission}
+	}
+	return f.Fs.Stat(name)
+}
+
+func (f *discoveryPermissionFS) Open(name string) (afero.File, error) {
+	if name == f.denyOpen {
+		f.deniedOpens.Add(1)
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
+	}
+	return f.Fs.Open(name)
+}
+
 func TestDevcontainerDiscovery(t *testing.T) {
 	t.Parallel()
 
@@ -4429,10 +4454,14 @@ func TestDevcontainerDiscovery(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name     string
-		agentDir string
-		fs       map[string]string
-		expected []codersdk.WorkspaceAgentDevcontainer
+		name             string
+		agentDir         string
+		fs               map[string]string
+		denyStat         string
+		denyOpen         string
+		ignoreDeniedOpen bool
+		closedDirs       []string
+		expected         []codersdk.WorkspaceAgentDevcontainer
 	}{
 		{
 			name:     "GitProjectInRootDir/SingleProject",
@@ -4563,6 +4592,78 @@ func TestDevcontainerDiscovery(t *testing.T) {
 			},
 		},
 		{
+			name:     "PermissionDeniedSibling",
+			agentDir: "/home/coder",
+			denyStat: "/home/coder/.archive/.git",
+			fs: map[string]string{
+				"/home/coder/.archive/retained":                     "",
+				"/home/coder/alpha/.git/HEAD":                       "",
+				"/home/coder/alpha/.devcontainer/devcontainer.json": "",
+				"/home/coder/zeta/.git/HEAD":                        "",
+				"/home/coder/zeta/.devcontainer/devcontainer.json":  "",
+			},
+			expected: []codersdk.WorkspaceAgentDevcontainer{
+				{WorkspaceFolder: "/home/coder/alpha", ConfigPath: "/home/coder/alpha/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+				{WorkspaceFolder: "/home/coder/zeta", ConfigPath: "/home/coder/zeta/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+			},
+		},
+		{
+			name:             "IgnoredProtectedData",
+			agentDir:         "/home/coder",
+			denyOpen:         "/home/coder/alpha/.data/postgres/18/docker/.gitignore",
+			ignoreDeniedOpen: true,
+			fs: map[string]string{
+				"/home/coder/alpha/.git/HEAD":                                   "",
+				"/home/coder/alpha/.gitignore":                                  ".data/",
+				"/home/coder/alpha/.devcontainer/devcontainer.json":             "",
+				"/home/coder/alpha/.data/postgres/18/docker/.gitignore":         "",
+				"/home/coder/alpha/.data/postgres/18/docker/.devcontainer.json": "",
+				"/home/coder/zeta/.git/HEAD":                                    "",
+				"/home/coder/zeta/.devcontainer/devcontainer.json":              "",
+			},
+			expected: []codersdk.WorkspaceAgentDevcontainer{
+				{WorkspaceFolder: "/home/coder/alpha", ConfigPath: "/home/coder/alpha/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+				{WorkspaceFolder: "/home/coder/zeta", ConfigPath: "/home/coder/zeta/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+			},
+		},
+		{
+			name:     "RealProtectedDirectories",
+			agentDir: "/home/coder",
+			closedDirs: []string{
+				"/home/coder/.archive",
+				"/home/coder/alpha/.data/postgres/18/docker",
+			},
+			fs: map[string]string{
+				"/home/coder/.archive/retained":                                 "",
+				"/home/coder/alpha/.git/HEAD":                                   "",
+				"/home/coder/alpha/.gitignore":                                  ".data/",
+				"/home/coder/alpha/.devcontainer/devcontainer.json":             "",
+				"/home/coder/alpha/.data/postgres/18/docker/.gitignore":         "",
+				"/home/coder/alpha/.data/postgres/18/docker/.devcontainer.json": "",
+				"/home/coder/zeta/.git/HEAD":                                    "",
+				"/home/coder/zeta/.devcontainer/devcontainer.json":              "",
+			},
+			expected: []codersdk.WorkspaceAgentDevcontainer{
+				{WorkspaceFolder: "/home/coder/alpha", ConfigPath: "/home/coder/alpha/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+				{WorkspaceFolder: "/home/coder/zeta", ConfigPath: "/home/coder/zeta/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+			},
+		},
+		{
+			name:     "UnreadableProjectIgnore",
+			agentDir: "/home/coder",
+			denyOpen: "/home/coder/alpha/.gitignore",
+			fs: map[string]string{
+				"/home/coder/alpha/.git/HEAD":                       "",
+				"/home/coder/alpha/.gitignore":                      "",
+				"/home/coder/alpha/.devcontainer/devcontainer.json": "",
+				"/home/coder/zeta/.git/HEAD":                        "",
+				"/home/coder/zeta/.devcontainer/devcontainer.json":  "",
+			},
+			expected: []codersdk.WorkspaceAgentDevcontainer{
+				{WorkspaceFolder: "/home/coder/zeta", ConfigPath: "/home/coder/zeta/.devcontainer/devcontainer.json", Status: codersdk.WorkspaceAgentDevcontainerStatusStopped},
+			},
+		},
+		{
 			name:     "RespectGitIgnore",
 			agentDir: "/home/coder",
 			fs: map[string]string{
@@ -4671,13 +4772,26 @@ func TestDevcontainerDiscovery(t *testing.T) {
 		},
 	}
 
-	initFS := func(t *testing.T, files map[string]string) afero.Fs {
+	initFS := func(t *testing.T, files map[string]string, closedDirs ...string) afero.Fs {
 		t.Helper()
 
 		fs := afero.NewMemMapFs()
+		if len(closedDirs) > 0 {
+			if os.Geteuid() == 0 {
+				t.Skip("permission fixture requires an unprivileged user")
+			}
+			fs = afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+		}
 		for name, content := range files {
+			require.NoError(t, fs.MkdirAll(filepath.Dir(name), 0o700))
 			err := afero.WriteFile(fs, name, []byte(content+"\n"), 0o600)
 			require.NoError(t, err)
+		}
+		for _, dir := range closedDirs {
+			require.NoError(t, fs.Chmod(dir, 0))
+			t.Cleanup(func() { require.NoError(t, fs.Chmod(dir, 0o700)) })
+			_, err := fs.Stat(filepath.Join(dir, ".git"))
+			require.ErrorIs(t, err, os.ErrPermission)
 		}
 		return fs
 	}
@@ -4695,10 +4809,11 @@ func TestDevcontainerDiscovery(t *testing.T) {
 				r = chi.NewRouter()
 			)
 
+			fs := &discoveryPermissionFS{Fs: initFS(t, tt.fs, tt.closedDirs...), denyStat: tt.denyStat, denyOpen: tt.denyOpen}
 			api := agentcontainers.NewAPI(logger,
 				agentcontainers.WithClock(mClock),
 				agentcontainers.WithWatcher(watcher.NewNoop()),
-				agentcontainers.WithFileSystem(initFS(t, tt.fs)),
+				agentcontainers.WithFileSystem(fs),
 				agentcontainers.WithManifestInfo("owner", "workspace", "parent-agent", tt.agentDir),
 				agentcontainers.WithContainerCLI(&fakeContainerCLI{}),
 				agentcontainers.WithDevcontainerCLI(&fakeDevcontainerCLI{}),
@@ -4754,6 +4869,9 @@ func TestDevcontainerDiscovery(t *testing.T) {
 			})
 
 			require.Equal(t, tt.expected, got.Devcontainers)
+			if tt.ignoreDeniedOpen {
+				require.Zero(t, fs.deniedOpens.Load(), "ignored directories must not be traversed for ignore files")
+			}
 		})
 	}
 

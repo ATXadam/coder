@@ -464,7 +464,13 @@ func (api *API) discoverDevcontainerProjects() error {
 			continue
 		}
 
-		isGitProject, err = afero.DirExists(api.fs, filepath.Join(api.agentDirectory, entry.Name(), ".git"))
+		projectPath := filepath.Join(api.agentDirectory, entry.Name())
+		isGitProject, err = afero.DirExists(api.fs, filepath.Join(projectPath, ".git"))
+		if errors.Is(err, fs.ErrPermission) {
+			api.logger.Warn(api.ctx, "skipping inaccessible dev container project",
+				slog.F("project_path", projectPath), slog.Error(err))
+			continue
+		}
 		if err != nil {
 			return xerrors.Errorf(".git dir exists: %w", err)
 		}
@@ -472,7 +478,14 @@ func (api *API) discoverDevcontainerProjects() error {
 		// If this directory is a git project, we'll search
 		// it for any `.devcontainer/devcontainer.json` files.
 		if isGitProject {
-			if err := api.discoverDevcontainersInProject(filepath.Join(api.agentDirectory, entry.Name())); err != nil {
+			if err := api.discoverDevcontainersInProject(projectPath); err != nil {
+				// Do not discover a project with unreadable ignore rules, but
+				// keep discovery available for other projects.
+				if errors.Is(err, fs.ErrPermission) {
+					api.logger.Warn(api.ctx, "skipping inaccessible dev container project",
+						slog.F("project_path", projectPath), slog.Error(err))
+					continue
+				}
 				return err
 			}
 		}
@@ -491,12 +504,12 @@ func (api *API) discoverDevcontainersInProject(projectPath string) error {
 		return xerrors.Errorf("read global git ignore patterns: %w", err)
 	}
 
-	patterns, err := ignore.ReadPatterns(api.ctx, logger, api.fs, projectPath)
+	patterns, err := ignore.ReadPatterns(api.ctx, logger, api.fs, projectPath, globalPatterns)
 	if err != nil {
 		return xerrors.Errorf("read git ignore patterns: %w", err)
 	}
 
-	matcher := gitignore.NewMatcher(append(globalPatterns, patterns...))
+	matcher := gitignore.NewMatcher(patterns)
 
 	devcontainerConfigPaths := []string{
 		"/.devcontainer/devcontainer.json",

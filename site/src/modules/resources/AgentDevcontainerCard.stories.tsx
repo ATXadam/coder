@@ -80,6 +80,19 @@ export const Dirty: Story = {
 	},
 };
 
+export const WaitingForInventory: Story = {
+	args: {
+		devcontainer: {
+			...MockWorkspaceAgentDevcontainer,
+			inventory_pending: true,
+			status: "stopped",
+			container: undefined,
+			agent: undefined,
+		},
+		subAgents: [],
+	},
+};
+
 export const Recreating: Story = {
 	args: {
 		devcontainer: {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -4435,6 +4436,170 @@ func (f *discoveryPermissionFS) Open(name string) (afero.File, error) {
 		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
 	}
 	return f.Fs.Open(name)
+}
+
+func TestEarlyDevcontainerConfigurationInventory(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Dev Container tests are not supported on Windows")
+	}
+	ctx := testutil.Context(t, testutil.WaitLong)
+	fs := afero.NewMemMapFs()
+	writeProject := func(folder string) {
+		for _, name := range []string{".git/HEAD", ".devcontainer/devcontainer.json"} {
+			path := filepath.Join(folder, name)
+			require.NoError(t, fs.MkdirAll(filepath.Dir(path), 0o700))
+			require.NoError(t, afero.WriteFile(fs, path, []byte("{}"), 0o600))
+		}
+	}
+	root := "/workspace"
+	retained := filepath.Join(root, "retained")
+	removed := filepath.Join(root, "removed")
+	added := filepath.Join(root, "added")
+	primary := filepath.Join(root, "primary")
+	writeProject(retained)
+	writeProject(removed)
+	primaryID := uuid.New()
+	ctrl := gomock.NewController(t)
+	// No Docker or native CLI calls are permitted until the startup gate opens.
+	containerCLI := acmock.NewMockContainerCLI(ctrl)
+	dcCLI := acmock.NewMockDevcontainerCLI(ctrl)
+	// A final broadcast can race with the test client closing its socket.
+	// Ignore only that transport close and the usual cancellation errors.
+	logger := slogtest.Make(t, &slogtest.Options{IgnoredErrorIs: []error{net.ErrClosed, context.Canceled, context.DeadlineExceeded}})
+	api := agentcontainers.NewAPI(logger,
+		agentcontainers.WithWatcher(watcher.NewNoop()),
+		agentcontainers.WithFileSystem(fs),
+		agentcontainers.WithContainerCLI(containerCLI),
+		agentcontainers.WithDevcontainerCLI(dcCLI),
+		agentcontainers.WithProjectDiscovery(true),
+		agentcontainers.WithDiscoveryAutostart(false),
+	)
+	api.Init(agentcontainers.WithManifestInfo("owner", "workspace", "parent", root),
+		agentcontainers.WithDevcontainers([]codersdk.WorkspaceAgentDevcontainer{
+			{ID: primaryID, WorkspaceFolder: primary, ConfigPath: filepath.Join(primary, ".devcontainer/devcontainer.json")},
+		}, []codersdk.WorkspaceAgentScript{{ID: primaryID, LogSourceID: uuid.New()}}))
+	t.Cleanup(func() { require.NoError(t, api.Close()) })
+	router := api.Routes()
+	api.StartEarlyDiscovery()
+
+	// The agent has not called Start yet, modeling a blocked startup script.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var early codersdk.WorkspaceAgentListContainersResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&early))
+	require.Empty(t, early.Containers)
+	require.Len(t, early.Devcontainers, 3)
+	ids := map[string]uuid.UUID{}
+	for _, dc := range early.Devcontainers {
+		require.True(t, dc.InventoryPending)
+		require.Nil(t, dc.Container)
+		require.Nil(t, dc.Agent)
+		ids[dc.WorkspaceFolder] = dc.ID
+	}
+	require.Equal(t, primaryID, ids[primary])
+	require.NotEqual(t, uuid.Nil, ids[retained])
+	require.NotEqual(t, uuid.Nil, ids[removed])
+
+	// A watch client receives the same provisional inventory while Start waits.
+	server := httptest.NewServer(router)
+	defer server.Close()
+	client, res, err := websocket.Dial(ctx, server.URL+"/watch", nil)
+	require.NoError(t, err)
+	if res != nil && res.Body != nil {
+		defer res.Body.Close()
+	}
+	defer client.CloseNow()
+	_, data, err := client.Read(ctx)
+	require.NoError(t, err)
+	var watched codersdk.WorkspaceAgentListContainersResponse
+	require.NoError(t, json.Unmarshal(data, &watched))
+	require.Equal(t, early, watched)
+
+	// Early read access does not release either mutating endpoint.
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		path := "/devcontainers/" + ids[retained].String()
+		if method == http.MethodPost {
+			path += "/recreate"
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		result := httptest.NewRecorder()
+		router.ServeHTTP(result, httptest.NewRequest(method, path, nil).WithContext(waitCtx))
+		require.ErrorIs(t, waitCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		require.Empty(t, result.Body.String())
+	}
+
+	// Startup may change the on-disk inventory. Only the later native scan
+	// can promote entries; retained configurations must keep their identity.
+	require.NoError(t, fs.RemoveAll(removed))
+	writeProject(added)
+	stopped := newFakeContainer(uuid.NewString(), filepath.Join(retained, ".devcontainer/devcontainer.json"), retained)
+	stopped.Running = false
+	containerCLI.EXPECT().List(gomock.Any()).Return(codersdk.WorkspaceAgentListContainersResponse{
+		Containers: []codersdk.WorkspaceAgentContainer{stopped},
+	}, nil).AnyTimes()
+	api.Start()
+	for {
+		_, data, err = client.Read(ctx)
+		require.NoError(t, err)
+		var current codersdk.WorkspaceAgentListContainersResponse
+		require.NoError(t, json.Unmarshal(data, &current))
+		if len(current.Devcontainers) != 3 {
+			continue
+		}
+		byFolder := map[string]codersdk.WorkspaceAgentDevcontainer{}
+		for _, dc := range current.Devcontainers {
+			byFolder[dc.WorkspaceFolder] = dc
+		}
+		late, hasAdded := byFolder[added]
+		_, hasRemoved := byFolder[removed]
+		if !hasAdded || hasRemoved || late.InventoryPending || byFolder[retained].InventoryPending || byFolder[retained].Container == nil || byFolder[primary].InventoryPending {
+			continue
+		}
+		require.Equal(t, ids[retained], byFolder[retained].ID)
+		require.Equal(t, stopped.ID, byFolder[retained].Container.ID)
+		require.Equal(t, primaryID, byFolder[primary].ID)
+		require.Equal(t, codersdk.WorkspaceAgentDevcontainerStatusStopped, byFolder[retained].Status)
+		require.Equal(t, codersdk.WorkspaceAgentDevcontainerStatusStopped, late.Status)
+		break
+	}
+}
+
+func TestEarlyDevcontainerInventoryKeepsLegacyReadinessGate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		discovery bool
+		autostart bool
+	}{
+		{name: "discovery-disabled"},
+		{name: "autostart-enabled", discovery: true, autostart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			api := agentcontainers.NewAPI(testutil.Logger(t),
+				agentcontainers.WithWatcher(watcher.NewNoop()),
+				agentcontainers.WithFileSystem(afero.NewMemMapFs()),
+				agentcontainers.WithManifestInfo("owner", "workspace", "parent", "/workspace"),
+				agentcontainers.WithContainerCLI(acmock.NewMockContainerCLI(ctrl)),
+				agentcontainers.WithDevcontainerCLI(acmock.NewMockDevcontainerCLI(ctrl)),
+				agentcontainers.WithProjectDiscovery(tc.discovery),
+				agentcontainers.WithDiscoveryAutostart(tc.autostart),
+			)
+			api.Init()
+			t.Cleanup(func() { require.NoError(t, api.Close()) })
+			api.StartEarlyDiscovery()
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			rec := httptest.NewRecorder()
+			api.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx))
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			require.Empty(t, rec.Body.String())
+		})
+	}
 }
 
 func TestDevcontainerDiscovery(t *testing.T) {

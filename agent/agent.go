@@ -1333,9 +1333,9 @@ func (a *agent) handleManifest(manifestOK *checkpoint) func(ctx context.Context,
 				// Init the container API with the manifest and client so that
 				// we can start accepting requests. The final start of the API
 				// happens after the startup scripts have been executed to
-				// ensure the presence of required tools. This means we can
-				// return existing devcontainers but actual container detection
-				// and creation will be deferred.
+				// ensure the presence of required tools. Filesystem-only project
+				// discovery may run before startup; runtime detection and
+				// creation remain deferred.
 				a.containerAPI.Init(
 					agentcontainers.WithManifestInfo(manifest.OwnerName, manifest.WorkspaceName, manifest.AgentName, manifest.Directory),
 					agentcontainers.WithDevcontainers(manifest.Devcontainers, manifest.Scripts),
@@ -1352,6 +1352,9 @@ func (a *agent) handleManifest(manifestOK *checkpoint) func(ctx context.Context,
 			}
 			err = a.trackGoroutine(func() {
 				start := time.Now()
+				if a.devcontainers {
+					a.containerAPI.StartEarlyDiscovery()
+				}
 				// Here we use the graceful context because the script runner is
 				// not directly tied to the agent API.
 				//

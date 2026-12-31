@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"go.uber.org/mock/gomock"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/xerrors"
 	"tailscale.com/net/speedtest"
@@ -47,6 +48,8 @@ import (
 	"cdr.dev/slog/v3/sloggers/slogtest"
 	"github.com/coder/coder/v2/agent"
 	"github.com/coder/coder/v2/agent/agentcontainers"
+	"github.com/coder/coder/v2/agent/agentcontainers/acmock"
+	"github.com/coder/coder/v2/agent/agentcontainers/watcher"
 	"github.com/coder/coder/v2/agent/agentssh"
 	"github.com/coder/coder/v2/agent/agenttest"
 	"github.com/coder/coder/v2/agent/proto"
@@ -3310,6 +3313,74 @@ waitForOutcomeLoop:
 		})
 		assert.NoError(t, err, "remove container")
 	}(container)
+}
+
+func TestAgent_DevcontainerInventoryDuringStartup(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell startup gate")
+	}
+	ctx := testutil.Context(t, testutil.WaitLong)
+	root := t.TempDir()
+	project := filepath.Join(root, "repo")
+	for _, name := range []string{".git/HEAD", ".devcontainer/devcontainer.json"} {
+		path := filepath.Join(project, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("{}"), 0o600))
+	}
+	gatePath := filepath.Join(root, "startup-gate")
+	require.NoError(t, exec.CommandContext(ctx, "mkfifo", gatePath).Run())
+	gate, err := os.OpenFile(gatePath, os.O_RDWR, 0o600)
+	require.NoError(t, err)
+	// The script remains blocked until the test explicitly releases the FIFO.
+	// Release it even if an assertion fails so agent cleanup is bounded.
+	released := false
+	defer func() {
+		if !released {
+			_, _ = gate.WriteString("release\n")
+		}
+		_ = gate.Close()
+	}()
+	ctrl := gomock.NewController(t)
+	containerCLI := acmock.NewMockContainerCLI(ctrl)
+	dcCLI := acmock.NewMockDevcontainerCLI(ctrl)
+	//nolint:dogsled // Only the client connection and lifecycle are needed.
+	conn, client, _, _, _ := setupAgent(t, agentsdk.Manifest{
+		Directory: root,
+		Scripts: []codersdk.WorkspaceAgentScript{{
+			ID: uuid.New(), LogSourceID: uuid.New(), DisplayName: "Blocked startup",
+			RunOnStart: true, Script: fmt.Sprintf("read -r line < %q", gatePath),
+		}},
+	}, 0, func(_ *agenttest.Client, o *agent.Options) {
+		o.Devcontainers = true
+		o.DevcontainerAPIOptions = append(o.DevcontainerAPIOptions,
+			agentcontainers.WithFileSystem(afero.NewOsFs()),
+			agentcontainers.WithWatcher(watcher.NewNoop()),
+			agentcontainers.WithContainerCLI(containerCLI),
+			agentcontainers.WithDevcontainerCLI(dcCLI),
+			agentcontainers.WithProjectDiscovery(true),
+			agentcontainers.WithDiscoveryAutostart(false),
+		)
+	})
+	inventory, err := conn.ListContainers(ctx)
+	require.NoError(t, err)
+	require.Len(t, inventory.Devcontainers, 1)
+	require.Equal(t, project, inventory.Devcontainers[0].WorkspaceFolder)
+	require.True(t, inventory.Devcontainers[0].InventoryPending)
+	require.Empty(t, inventory.Containers)
+	require.NotContains(t, client.GetLifecycleStates(), codersdk.WorkspaceAgentLifecycleReady)
+
+	containerCLI.EXPECT().List(gomock.Any()).Return(codersdk.WorkspaceAgentListContainersResponse{}, nil).AnyTimes()
+	_, err = gate.WriteString("release\n")
+	require.NoError(t, err)
+	released = true
+	testutil.Eventually(ctx, t, func(ctx context.Context) bool {
+		result, err := conn.ListContainers(ctx)
+		return err == nil && len(result.Devcontainers) == 1 &&
+			!result.Devcontainers[0].InventoryPending &&
+			result.Devcontainers[0].ID == inventory.Devcontainers[0].ID &&
+			slices.Contains(client.GetLifecycleStates(), codersdk.WorkspaceAgentLifecycleReady)
+	}, testutil.IntervalFast, "runtime inventory never became ready")
 }
 
 func TestAgent_DevcontainersDisabledForSubAgent(t *testing.T) {

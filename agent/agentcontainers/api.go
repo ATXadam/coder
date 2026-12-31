@@ -90,6 +90,9 @@ type API struct {
 	mu                       sync.RWMutex  // Protects the following fields.
 	initDone                 bool          // Whether Init has been called.
 	initialUpdateDone        chan struct{} // Closed after first updateContainers call in updaterLoop.
+	earlyInventoryReady      chan struct{} // Closed after the optional filesystem-only scan.
+	earlyDiscoveryStarted    bool
+	earlyDevcontainers       map[string]codersdk.WorkspaceAgentDevcontainer // Provisional configuration inventory.
 	updateChans              []chan struct{}
 	closed                   bool
 	containers               codersdk.WorkspaceAgentListContainersResponse  // Output from the last list operation.
@@ -328,6 +331,8 @@ func NewAPI(logger slog.Logger, options ...Option) *API {
 		ctx:                         ctx,
 		cancel:                      cancel,
 		initialUpdateDone:           make(chan struct{}),
+		earlyInventoryReady:         make(chan struct{}),
+		earlyDevcontainers:          make(map[string]codersdk.WorkspaceAgentDevcontainer),
 		updateTrigger:               make(chan chan error),
 		updateInterval:              defaultUpdateInterval,
 		logger:                      logger,
@@ -398,6 +403,26 @@ func (api *API) Init(opts ...Option) {
 	}
 }
 
+// StartEarlyDiscovery exposes a filesystem-only configuration inventory while
+// startup scripts are running. It never lists Docker containers, reads native
+// Dev Container configuration or starts subagents. Autostart-enabled discovery
+// keeps its existing, post-startup behavior.
+func (api *API) StartEarlyDiscovery() {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if api.closed || !api.initDone || !api.projectDiscovery || api.discoveryAutostart ||
+		api.agentDirectory == "" || api.earlyDiscoveryStarted || api.watcherDone != nil {
+		return
+	}
+	api.earlyDiscoveryStarted = true
+	go func() {
+		defer close(api.earlyInventoryReady)
+		if err := api.discoverDevcontainerProjects(true); err != nil {
+			api.logger.Warn(api.ctx, "early dev container configuration discovery", slog.Error(err))
+		}
+	}()
+}
+
 // Start starts the API by initializing the watcher and updater loops.
 // This method calls Init, if it is desired to apply options after
 // the API has been created, it should be done by calling Init before
@@ -429,16 +454,31 @@ func (api *API) discover() {
 	defer api.logger.Debug(api.ctx, "project discovery finished")
 	api.logger.Debug(api.ctx, "project discovery started")
 
-	if err := api.discoverDevcontainerProjects(); err != nil {
+	// Run the normal discovery again after startup. Provisional entries which
+	// disappeared or became inaccessible are not promoted into runtime state.
+	if api.earlyDiscoveryStarted {
+		select {
+		case <-api.earlyInventoryReady:
+		case <-api.ctx.Done():
+			return
+		}
+	}
+	if err := api.discoverDevcontainerProjects(false); err != nil {
 		api.logger.Error(api.ctx, "discovering dev container projects", slog.Error(err))
 	}
+	api.mu.Lock()
+	if len(api.earlyDevcontainers) > 0 {
+		clear(api.earlyDevcontainers)
+		api.broadcastUpdatesLocked()
+	}
+	api.mu.Unlock()
 
 	if err := api.RefreshContainers(api.ctx); err != nil {
 		api.logger.Error(api.ctx, "refreshing containers after discovery", slog.Error(err))
 	}
 }
 
-func (api *API) discoverDevcontainerProjects() error {
+func (api *API) discoverDevcontainerProjects(early bool) error {
 	isGitProject, err := afero.DirExists(api.fs, filepath.Join(api.agentDirectory, ".git"))
 	if err != nil {
 		return xerrors.Errorf(".git dir exists: %w", err)
@@ -448,7 +488,7 @@ func (api *API) discoverDevcontainerProjects() error {
 	// the project for any `.devcontainer/devcontainer.json`
 	// files.
 	if isGitProject {
-		return api.discoverDevcontainersInProject(api.agentDirectory)
+		return api.discoverDevcontainersInProject(api.agentDirectory, early)
 	}
 
 	// The agent directory is _not_ a git project, so we'll
@@ -460,6 +500,9 @@ func (api *API) discoverDevcontainerProjects() error {
 	}
 
 	for _, entry := range entries {
+		if err := api.ctx.Err(); err != nil {
+			return err
+		}
 		if !entry.IsDir() {
 			continue
 		}
@@ -478,7 +521,7 @@ func (api *API) discoverDevcontainerProjects() error {
 		// If this directory is a git project, we'll search
 		// it for any `.devcontainer/devcontainer.json` files.
 		if isGitProject {
-			if err := api.discoverDevcontainersInProject(projectPath); err != nil {
+			if err := api.discoverDevcontainersInProject(projectPath, early); err != nil {
 				// Do not discover a project with unreadable ignore rules, but
 				// keep discovery available for other projects.
 				if errors.Is(err, fs.ErrPermission) {
@@ -494,7 +537,7 @@ func (api *API) discoverDevcontainerProjects() error {
 	return nil
 }
 
-func (api *API) discoverDevcontainersInProject(projectPath string) error {
+func (api *API) discoverDevcontainersInProject(projectPath string, early bool) error {
 	logger := api.logger.
 		Named("project-discovery").
 		With(slog.F("project_path", projectPath))
@@ -517,6 +560,9 @@ func (api *API) discoverDevcontainersInProject(projectPath string) error {
 	}
 
 	return afero.Walk(api.fs, projectPath, func(path string, info fs.FileInfo, err error) error {
+		if ctxErr := api.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			logger.Error(api.ctx, "encountered error while walking for dev container projects",
 				slog.F("path", path),
@@ -563,6 +609,24 @@ func (api *API) discoverDevcontainersInProject(projectPath string) error {
 					Status:          codersdk.WorkspaceAgentDevcontainerStatusStopped,
 					Dirty:           false, // Updated later based on config file changes.
 					Container:       nil,
+				}
+
+				if prior, ok := api.earlyDevcontainers[workspaceFolder]; ok {
+					if early {
+						// Keep the first matching configuration, as normal discovery does.
+						api.mu.Unlock()
+						continue
+					}
+					if prior.ConfigPath == path {
+						dc.ID = prior.ID
+					}
+				}
+				if early {
+					dc.InventoryPending = true
+					api.earlyDevcontainers[workspaceFolder] = dc
+					api.broadcastUpdatesLocked()
+					api.mu.Unlock()
+					continue
 				}
 
 				if api.discoveryAutostart {
@@ -661,6 +725,12 @@ func (api *API) updaterLoop() {
 		api.logger.Debug(api.ctx, "initial containers update complete")
 	}
 	close(api.initialUpdateDone)
+	// Reconcile pending inventory even when the runtime records did not change.
+	api.mu.Lock()
+	if api.earlyDiscoveryStarted {
+		api.broadcastUpdatesLocked()
+	}
+	api.mu.Unlock()
 
 	// We utilize a TickerFunc here instead of a regular Ticker so that
 	// we can guarantee execution of the updateContainers method after
@@ -725,34 +795,37 @@ func (api *API) UpdateSubAgentClient(client SubAgentClient) {
 func (api *API) Routes() http.Handler {
 	r := chi.NewRouter()
 
-	ensureInitialUpdateDoneMW := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-			select {
-			case <-api.ctx.Done():
-				httpapi.Write(r.Context(), rw, http.StatusServiceUnavailable, codersdk.Response{
-					Message: "API closed",
-					Detail:  "The API is closed and cannot process requests.",
-				})
-				return
-			case <-r.Context().Done():
-				return
-			case <-api.initialUpdateDone:
-				// Initial update is done, we can start processing requests.
-			}
-			next.ServeHTTP(rw, r)
-		})
+	ensureInventoryMW := func(readOnly bool) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				var early <-chan struct{}
+				if readOnly {
+					early = api.earlyInventoryReady
+				}
+				select {
+				case <-api.ctx.Done():
+					httpapi.Write(r.Context(), rw, http.StatusServiceUnavailable, codersdk.Response{
+						Message: "API closed",
+						Detail:  "The API is closed and cannot process requests.",
+					})
+					return
+				case <-r.Context().Done():
+					return
+				case <-api.initialUpdateDone:
+				case <-early:
+					// Configuration inventory only; runtime mutation still waits.
+				}
+				next.ServeHTTP(rw, r)
+			})
+		}
 	}
 
-	// For now, all endpoints require the initial update to be done.
-	// If we want to allow some endpoints to be available before
-	// the initial update, we can enable this per-route.
-	r.Use(ensureInitialUpdateDoneMW)
-
-	r.Get("/", api.handleList)
-	r.Get("/watch", api.watchContainers)
+	r.With(ensureInventoryMW(true)).Get("/", api.handleList)
+	r.With(ensureInventoryMW(true)).Get("/watch", api.watchContainers)
 	// TODO(mafredri): Simplify this route as the previous /devcontainers
 	// /-route was dropped. We can drop the /devcontainers prefix here too.
 	r.Route("/devcontainers/{devcontainer}", func(r chi.Router) {
+		r.Use(ensureInventoryMW(false))
 		r.Post("/recreate", api.handleDevcontainerRecreate)
 		r.Delete("/", api.handleDevcontainerDelete)
 	})
@@ -1007,6 +1080,10 @@ func (api *API) processUpdatedContainersLocked(ctx context.Context, updated code
 			Container:       container,
 		}
 
+		if prior, ok := api.earlyDevcontainers[workspaceFolder]; ok && prior.ConfigPath == configFile {
+			dc.ID = prior.ID
+		}
+
 		if configFile != "" {
 			if err := api.watcher.Add(configFile); err != nil {
 				logger.With(dcFields(dc)...).Error(ctx, "watch devcontainer config file failed", slog.Error(err))
@@ -1216,8 +1293,14 @@ func (api *API) getContainers() (codersdk.WorkspaceAgentListContainersResponse, 
 	}
 
 	var devcontainers []codersdk.WorkspaceAgentDevcontainer
-	if len(api.knownDevcontainers) > 0 {
-		devcontainers = make([]codersdk.WorkspaceAgentDevcontainer, 0, len(api.knownDevcontainers))
+	pending := api.earlyDiscoveryStarted
+	select {
+	case <-api.initialUpdateDone:
+		pending = false
+	default:
+	}
+	if len(api.knownDevcontainers) > 0 || len(api.earlyDevcontainers) > 0 {
+		devcontainers = make([]codersdk.WorkspaceAgentDevcontainer, 0, len(api.knownDevcontainers)+len(api.earlyDevcontainers))
 		for _, dc := range api.knownDevcontainers {
 			if api.ignoredDevcontainers[dc.WorkspaceFolder] {
 				continue
@@ -1233,6 +1316,13 @@ func (api *API) getContainers() (codersdk.WorkspaceAgentListContainersResponse, 
 				}
 			}
 
+			dc.InventoryPending = pending
+			devcontainers = append(devcontainers, dc)
+		}
+		for folder, dc := range api.earlyDevcontainers {
+			if _, known := api.knownDevcontainers[folder]; known || api.ignoredDevcontainers[folder] {
+				continue
+			}
 			devcontainers = append(devcontainers, dc)
 		}
 		slices.SortFunc(devcontainers, func(a, b codersdk.WorkspaceAgentDevcontainer) int {
@@ -2245,6 +2335,9 @@ func (api *API) Close() error {
 	}
 	if api.discoverDone != nil {
 		<-api.discoverDone
+	}
+	if api.earlyDiscoveryStarted {
+		<-api.earlyInventoryReady
 	}
 
 	// Wait for all async tasks to complete.

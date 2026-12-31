@@ -21,8 +21,8 @@ concurrency:
 env:
   # Apply these source commits in order. A new patch set has a new completion
   # suffix, preserving previously published branch, tag and image identities.
-  PATCH_COMMITS: "30b0b5b9d309c30b335915e6fc2f98ab7759c372 085f9bcfe10218cd0f4b187d96d61af12645cea5"
-  PATCH_SUFFIX: devcontainer-agent-watch-discovery
+  PATCH_COMMITS: "30b0b5b9d309c30b335915e6fc2f98ab7759c372 085f9bcfe10218cd0f4b187d96d61af12645cea5 c66abbfafc134b9048d5486af513cb8eafc4c7ac"
+  PATCH_SUFFIX: devcontainer-agent-watch-discovery-early-inventory
   IMAGE_REPO: ghcr.io/atxadam/coder
 
 jobs:
@@ -178,8 +178,14 @@ jobs:
         run: |
           set -euo pipefail
           go test ./agent/agentcontainers -run '^TestAPI$/^SubAgentLifecycle$' -count=1 -timeout=10m
-          go test ./agent/agentcontainers -run '^TestDevcontainerDiscovery$' -count=1 -timeout=10m
+          go test ./agent/agentcontainers -run '^(TestDevcontainerDiscovery|TestEarlyDevcontainerConfigurationInventory|TestEarlyDevcontainerInventoryKeepsLegacyReadinessGate)$' -count=1 -timeout=10m
           go test ./agent/agentcontainers/ignore -count=1 -timeout=10m
+          go test ./agent -run '^TestAgent_DevcontainerInventoryDuringStartup$' -count=1 -timeout=10m
+          CGO_ENABLED=1 go test -race ./agent/agentcontainers -run '^(TestEarlyDevcontainerConfigurationInventory|TestEarlyDevcontainerInventoryKeepsLegacyReadinessGate)$' -count=1 -timeout=10m
+          pnpm --dir site test src/modules/resources/AgentDevcontainerCard.test.tsx src/modules/resources/useAgentContainers.test.tsx
+          pnpm --dir site exec playwright install --with-deps chromium --only-shell
+          pnpm --dir site test:storybook --run src/modules/resources/AgentDevcontainerCard.stories.tsx -t 'Waiting For Inventory' --reporter=json --outputFile "$RUNNER_TEMP/early-inventory-story.json"
+          jq -e '.numPassedTests > 0 and .numFailedTests == 0' "$RUNNER_TEMP/early-inventory-story.json" >/dev/null
 
       - name: Package with upstream Dockerfiles and smoke-test
         shell: bash

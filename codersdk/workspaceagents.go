@@ -498,6 +498,10 @@ type WorkspaceAgentDevcontainer struct {
 	ConfigPath      string        `json:"config_path,omitempty"`
 	SubagentID      uuid.NullUUID `json:"subagent_id,omitempty" format:"uuid"`
 
+	// InventoryPending indicates a configuration-only entry while runtime
+	// inventory is incomplete. Container actions are not yet available.
+	InventoryPending bool `json:"inventory_pending,omitempty"`
+
 	// Additional runtime fields.
 	Status    WorkspaceAgentDevcontainerStatus `json:"status"`
 	Dirty     bool                             `json:"dirty"`
@@ -513,6 +517,7 @@ func (d WorkspaceAgentDevcontainer) Equals(other WorkspaceAgentDevcontainer) boo
 		d.WorkspaceFolder == other.WorkspaceFolder &&
 		d.SubagentID == other.SubagentID &&
 		d.Status == other.Status &&
+		d.InventoryPending == other.InventoryPending &&
 		d.Dirty == other.Dirty &&
 		(d.Container == nil && other.Container == nil ||
 			(d.Container != nil && other.Container != nil && d.Container.ID == other.Container.ID)) &&

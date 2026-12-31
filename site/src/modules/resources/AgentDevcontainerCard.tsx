@@ -150,12 +150,15 @@ export const AgentDevcontainerCard: React.FC<AgentDevcontainerCardProps> = ({
 		},
 	});
 
-	const showDevcontainerControls = subAgent && devcontainer.container;
+	const showDevcontainerControls =
+		!devcontainer.inventory_pending && subAgent && devcontainer.container;
 	const isTransitioning =
+		Boolean(devcontainer.inventory_pending) ||
 		devcontainer.status === "starting" ||
 		devcontainer.status === "stopping" ||
 		devcontainer.status === "deleting";
 	const showSubAgentApps =
+		!devcontainer.inventory_pending &&
 		devcontainer.status !== "deleting" &&
 		devcontainer.status !== "starting" &&
 		subAgent?.status === "connected" &&
@@ -164,7 +167,9 @@ export const AgentDevcontainerCard: React.FC<AgentDevcontainerCardProps> = ({
 		devcontainer.status === "starting" || subAgent?.status === "connecting";
 
 	const handleRebuildDevcontainer = () => {
-		rebuildDevcontainerMutation.mutate();
+		if (!isTransitioning) {
+			rebuildDevcontainerMutation.mutate();
+		}
 	};
 
 	const appsClasses = "flex flex-wrap gap-4 empty:hidden md:justify-start";
@@ -225,16 +230,17 @@ export const AgentDevcontainerCard: React.FC<AgentDevcontainerCardProps> = ({
 							)}
 						</span>
 					</div>
-					{subAgent?.status === "connected" && (
-						<>
-							<SubAgentOutdatedTooltip
-								devcontainer={devcontainer}
-								agent={subAgent}
-								onUpdate={handleRebuildDevcontainer}
-							/>
-							<AgentLatency agent={subAgent} />
-						</>
-					)}
+					{!devcontainer.inventory_pending &&
+						subAgent?.status === "connected" && (
+							<>
+								<SubAgentOutdatedTooltip
+									devcontainer={devcontainer}
+									agent={subAgent}
+									onUpdate={handleRebuildDevcontainer}
+								/>
+								<AgentLatency agent={subAgent} />
+							</>
+						)}
 					{subAgent?.status === "connecting" && (
 						<>
 							<Skeleton width={160} variant="text" />
@@ -383,6 +389,9 @@ export const AgentDevcontainerCard: React.FC<AgentDevcontainerCardProps> = ({
 };
 
 function rebuildButtonLabel(devcontainer: WorkspaceAgentDevcontainer) {
+	if (devcontainer.inventory_pending) {
+		return "Preparing";
+	}
 	switch (devcontainer.status) {
 		case "deleting":
 			return "Deleting";

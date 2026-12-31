@@ -12473,6 +12473,11 @@ export interface WorkspaceAgentDevcontainer {
 	readonly config_path?: string;
 	readonly subagent_id?: string;
 	/**
+	 * InventoryPending indicates a configuration-only entry while runtime
+	 * inventory is incomplete. Container actions are not yet available.
+	 */
+	readonly inventory_pending?: boolean;
+	/**
 	 * Additional runtime fields.
 	 */
 	readonly status: WorkspaceAgentDevcontainerStatus;
